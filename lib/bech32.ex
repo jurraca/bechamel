@@ -220,41 +220,41 @@ defmodule Bechamel do
   def convertbits(data, frombits, tobits, pad)
       when is_binary(data) and is_integer(frombits) and is_integer(tobits) and is_boolean(pad) and
              frombits >= tobits and frombits > 0 and tobits > 0 do
-    num_data_bits = bit_size(data)
-    num_tail_bits = rem(num_data_bits, tobits)
-
-    data =
-      if pad do
-        missing_bits = 8 - num_tail_bits
-        <<data::bitstring, 0::size(missing_bits)>>
-      else
+    bits =
+      if frombits == 8 do
         data
+      else
+        for <<v::8 <- data>>, into: <<>>, do: <<v::size(frombits)>>
       end
 
-    :erlang.list_to_binary(for <<x::size(^tobits) <- data>>, do: x)
+    num_tail_bits = rem(bit_size(bits), tobits)
+
+    bits =
+      if pad and num_tail_bits > 0 do
+        missing_bits = tobits - num_tail_bits
+        <<bits::bitstring, 0::size(missing_bits)>>
+      else
+        bits
+      end
+
+    for <<x::size(^tobits) <- bits>>, into: <<>>, do: <<x::8>>
   end
 
   def convertbits(data, frombits, tobits, pad)
       when is_binary(data) and is_integer(frombits) and is_integer(tobits) and is_boolean(pad) and
              frombits <= tobits and frombits > 0 and tobits > 0 do
-    data =
-      data
-      |> :erlang.binary_to_list()
-      |> Enum.reverse()
-      |> Enum.reduce("", fn v, acc ->
-        <<v::size(frombits), acc::bitstring>>
-      end)
+    bits = for <<v::8 <- data>>, into: <<>>, do: <<v::size(frombits)>>
+    leftover_bits = rem(bit_size(bits), tobits)
 
-    data =
-      if pad do
-        leftover_bits = bit_size(data) |> rem(tobits)
+    bits =
+      if pad and leftover_bits > 0 do
         padding_bits = tobits - leftover_bits
-        <<data::bitstring, 0::size(padding_bits)>>
+        <<bits::bitstring, 0::size(padding_bits)>>
       else
-        data
+        bits
       end
 
-    for(<<c::size(^tobits) <- data>>, do: c) |> :erlang.list_to_binary()
+    for <<c::size(^tobits) <- bits>>, into: <<>>, do: <<c::8>>
   end
 
   @doc ~S"""
@@ -268,9 +268,9 @@ defmodule Bechamel do
   """
   @spec segwit_encode(String.t(), non_neg_integer, binary) :: String.t()
   def segwit_encode(hrp, witver, witprog)
-      when is_binary(hrp) and is_integer(witver) and (witver >= 0 or witver < 16) and
+      when is_binary(hrp) and is_integer(witver) and witver >= 0 and witver <= 16 and
              is_binary(witprog) do
-    encode_from_5bit(hrp, <<witver::8, convertbits(witprog, 8, 5, false)::binary>>)
+    encode_from_5bit(hrp, <<witver::8, convertbits(witprog, 8, 5, true)::binary>>)
   end
 
   @doc ~S"""
@@ -296,69 +296,14 @@ defmodule Bechamel do
              | :checksum_failed
              | :invalid_char
              | :mixed_case_char
+             | :invalid_padding
              | :invalid_input}
   def decode(addr, opts \\ [])
 
   def decode(addr, opts) when is_binary(addr) do
-    unless Enum.any?(:erlang.binary_to_list(addr), fn c -> c < ?! or c > ?~ end) do
-      unless mixed_case?(addr) do
-        addr = String.downcase(addr)
-        data_part = ~r/.+(1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+)$/ |> Regex.run(addr)
-
-        case ~r/.*(1.+)$/ |> Regex.run(addr, return: :index) do
-          nil ->
-            {:error, :no_separator}
-
-          [_, {last_one_pos, _tail_size_including_one}] ->
-            cond do
-              last_one_pos === 0 ->
-                {:error, :no_hrp}
-
-              last_one_pos + 7 > byte_size(addr) ->
-                {:error, :checksum_too_short}
-
-              byte_size(addr) > 90 and not Keyword.get(opts, :ignore_length, false) ->
-                {:error, :too_long}
-
-              data_part === nil ->
-                {:error, :not_in_charset}
-
-              true ->
-                <<hrp::binary-size(^last_one_pos), "1", data_with_checksum::binary>> = addr
-
-                case verify_checksum(hrp, data_with_checksum) do
-                  :ok ->
-                    checksum_bits = 6 * 8
-                    data_bits = bit_size(data_with_checksum) - checksum_bits
-
-                    <<data::bitstring-size(^data_bits), _checksum::size(^checksum_bits)>> =
-                      data_with_checksum
-
-                    data =
-                      data
-                      |> :erlang.binary_to_list()
-                      |> Enum.map(&char_to_value/1)
-                      |> Enum.reverse()
-                      |> Enum.reduce(
-                        "",
-                        fn v, acc ->
-                          <<v::5, acc::bitstring>>
-                        end
-                      )
-                      |> align_data()
-
-                    {:ok, hrp, data}
-
-                  {:error, reason} ->
-                    {:error, reason}
-                end
-            end
-        end
-      else
-        {:error, :mixed_case_char}
-      end
-    else
-      {:error, :invalid_char}
+    with {:ok, hrp, data_5bit} <- decode_to_5bit(addr, opts),
+         {:ok, data_8bit} <- decode_5bit_to_8bit(data_5bit) do
+      {:ok, hrp, data_8bit}
     end
   end
 
@@ -381,29 +326,33 @@ defmodule Bechamel do
              :invalid_size
              | :invalid_witness_version
              | :wrong_hrp
-             | :no_seperator
+             | :no_separator
              | :no_hrp
              | :checksum_too_short
              | :too_long
              | :not_in_charset
              | :checksum_failed
              | :invalid_char
-             | :mixed_case_char}
+             | :mixed_case_char
+             | :invalid_padding
+             | :invalid_input}
   def segwit_decode(hrp, addr) when is_binary(hrp) and is_binary(addr) do
-    case decode(addr) do
-      {:ok, ^hrp, data_8bit} ->
-        <<witver::8, data::binary>> = convertbits(data_8bit, 8, 5, true)
-        decoded = convertbits(data, 5, 8, false)
-        decoded_size = byte_size(decoded)
-
-        with {_, false} <- {:invalid_size, decoded_size < 2 or decoded_size > 40},
+    case decode_to_5bit(addr, []) do
+      {:ok, ^hrp, <<witver::8, prog_5bit::binary>>} ->
+        with {:ok, decoded} <- decode_5bit_to_8bit(prog_5bit),
+             decoded_size = byte_size(decoded),
+             {_, false} <- {:invalid_size, decoded_size < 2 or decoded_size > 40},
              {_, false} <- {:invalid_witness_version, witver > 16},
              {_, false} <-
                {:invalid_size, witver === 0 and decoded_size !== 20 and decoded_size !== 32} do
           {:ok, witver, decoded}
         else
+          {:error, reason} -> {:error, reason}
           {reason, _} -> {:error, reason}
         end
+
+      {:ok, ^hrp, <<>>} ->
+        {:error, :invalid_size}
 
       {:ok, _other_hrp, _data} ->
         {:error, :wrong_hrp}
@@ -415,29 +364,94 @@ defmodule Bechamel do
 
   def segwit_decode(_, _), do: {:error, :invalid_input}
 
+  defp decode_to_5bit(addr, opts) do
+    cond do
+      not valid_bech32_ascii?(addr) ->
+        {:error, :invalid_char}
+
+      mixed_case?(addr) ->
+        {:error, :mixed_case_char}
+
+      true ->
+        addr = String.downcase(addr)
+
+        case last_separator_pos(addr) do
+          nil ->
+            {:error, :no_separator}
+
+          0 ->
+            {:error, :no_hrp}
+
+          last_one_pos when last_one_pos + 7 > byte_size(addr) ->
+            {:error, :checksum_too_short}
+
+          last_one_pos ->
+            if byte_size(addr) > 90 and not Keyword.get(opts, :ignore_length, false) do
+              {:error, :too_long}
+            else
+              <<hrp::binary-size(^last_one_pos), "1", data_with_checksum::binary>> = addr
+
+              with {:ok, values} <- decode_charset(data_with_checksum, []),
+                   :ok <- verify_values_checksum(hrp, values) do
+                data_len = length(values) - 6
+                data_5bit = values |> Enum.take(data_len) |> :erlang.list_to_binary()
+                {:ok, hrp, data_5bit}
+              end
+            end
+        end
+    end
+  end
+
+  defp valid_bech32_ascii?(<<>>), do: true
+
+  defp valid_bech32_ascii?(<<c, rest::binary>>) when c >= ?! and c <= ?~,
+    do: valid_bech32_ascii?(rest)
+
+  defp valid_bech32_ascii?(_), do: false
+
+  defp last_separator_pos(bin), do: last_separator_pos(bin, 0, nil)
+  defp last_separator_pos(<<>>, _idx, last), do: last
+
+  defp last_separator_pos(<<?1, rest::binary>>, idx, _last),
+    do: last_separator_pos(rest, idx + 1, idx)
+
+  defp last_separator_pos(<<_, rest::binary>>, idx, last),
+    do: last_separator_pos(rest, idx + 1, last)
+
+  defp decode_charset(<<>>, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp decode_charset(<<c, rest::binary>>, acc) do
+    case char_to_value(c) do
+      nil -> {:error, :not_in_charset}
+      v -> decode_charset(rest, [v | acc])
+    end
+  end
+
+  defp verify_values_checksum(hrp, values) do
+    if polymod(hrp_expand(hrp) ++ values) === 1, do: :ok, else: {:error, :checksum_failed}
+  end
+
+  defp decode_5bit_to_8bit(data_5bit) do
+    bits = for <<v::8 <- data_5bit>>, into: <<>>, do: <<v::5>>
+    bitlen = bit_size(bits)
+    pad_bits = rem(bitlen, 8)
+
+    if pad_bits >= 5 do
+      {:error, :invalid_padding}
+    else
+      byte_len = div(bitlen, 8)
+      <<bytes::binary-size(^byte_len), padding::size(^pad_bits)>> = bits
+
+      if padding == 0 do
+        {:ok, bytes}
+      else
+        {:error, :invalid_padding}
+      end
+    end
+  end
+
   @spec mixed_case?(String.t()) :: boolean
   defp mixed_case?(addr) when is_binary(addr) do
     String.downcase(addr) !== addr and String.upcase(addr) !== addr
-  end
-
-  @spec align_data(String.t()) :: String.t()
-  defp align_data(data) do
-    # Aligns the bitstring to full bytes, padding with zero bits if necessary.
-    data_bitlen = bit_size(data)
-    data_bytes = div(data_bitlen, 8)
-
-    case rem(data_bitlen, 8) do
-      0 ->
-        data
-
-      n when n < 5 ->
-        data_bitlen = data_bytes * 8
-        <<data::bitstring-size(^data_bitlen), _::bitstring>> = data
-        data
-
-      n ->
-        missing_bits = 8 - n
-        <<data::bitstring, 0::size(missing_bits)>>
-    end
   end
 end

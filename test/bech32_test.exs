@@ -16,7 +16,8 @@ defmodule BechamelTest do
   test "decoding" do
     assert {:ok, "ckb",
             <<1, 0, 248, 233, 196, 92, 241, 52, 177, 249, 178, 100, 1, 226, 254, 133, 46, 33, 214,
-              246, 151, 234>>} === Bechamel.decode("ckb1qyq036wytncnfv0ekfjqrch7s5hzr4hkjl4qs54f7e")
+              246, 151, 234>>} ===
+             Bechamel.decode("ckb1qyq036wytncnfv0ekfjqrch7s5hzr4hkjl4qs54f7e")
   end
 
   test "valid_predicate? returns true for valid addresses" do
@@ -64,8 +65,8 @@ defmodule BechamelTest do
   end
 
   test "ignore_length option allows addresses over 90 characters" do
-    # Create a long data payload (50 bytes = 80 chars in bech32 encoding, plus hrp and checksum > 90)
-    long_data = :binary.copy(<<1, 2, 3, 4, 5>>, 10)
+    # Create a long data payload (55 bytes = 88 chars in bech32 encoding, plus hrp and checksum = 98 > 90)
+    long_data = :binary.copy(<<1, 2, 3, 4, 5>>, 11)
     long_addr = Bechamel.encode("ckb", long_data)
 
     # Verify the address is actually over 90 characters
@@ -74,8 +75,52 @@ defmodule BechamelTest do
     # Without ignore_length, should fail
     assert {:error, :too_long} = Bechamel.decode(long_addr)
 
-    # With ignore_length: true, should succeed
-    assert {:ok, "ckb", _data} = Bechamel.decode(long_addr, ignore_length: true)
+    # With ignore_length: true, should succeed and preserve exact payload
+    assert {:ok, "ckb", ^long_data} = Bechamel.decode(long_addr, ignore_length: true)
+  end
+
+  test "encode/decode roundtrips exact payload across all byte lengths 0..64 (including multiples of 5)" do
+    for len <- 0..64 do
+      data = :binary.copy(<<0xAB>>, len)
+      encoded = Bechamel.encode("test", data)
+      assert {:ok, "test", ^data} = Bechamel.decode(encoded, ignore_length: true)
+    end
+  end
+
+  test "convertbits does not append spurious zero group when input is 5-bit aligned" do
+    # 5 bytes = 40 bits = exactly 8 5-bit groups
+    assert byte_size(Bechamel.convertbits(<<1, 2, 3, 4, 5>>, 8, 5, true)) == 8
+    # 25 bytes = 200 bits = exactly 40 5-bit groups
+    assert byte_size(Bechamel.convertbits(:binary.copy(<<1>>, 25), 8, 5, true)) == 40
+    # 32 bytes = 256 bits = 52 5-bit groups (4 zero pad bits)
+    assert byte_size(Bechamel.convertbits(:binary.copy(<<1>>, 32), 8, 5, true)) == 52
+  end
+
+  test "decode rejects excess (>= 5) or non-zero padding bits per BIP-173" do
+    # 5 bytes encoded as 9 5-bit groups (1 extra zero group => 5 leftover padding bits)
+    excess_pad = Bechamel.encode_from_5bit("test", <<0, 0, 0, 0, 0, 0, 0, 0, 0>>)
+    assert {:error, :invalid_padding} = Bechamel.decode(excess_pad)
+
+    # 1 byte = 8 bits -> 2 5-bit groups (10 bits, 2 pad bits); set low pad bit to 1
+    nonzero_pad = Bechamel.encode_from_5bit("test", <<0, 1>>)
+    assert {:error, :invalid_padding} = Bechamel.decode(nonzero_pad)
+  end
+
+  test "segwit_encode roundtrips witness versions 0..16 and rejects out-of-range versions" do
+    prog20 = :binary.copy(<<0x75>>, 20)
+    prog32 = :binary.copy(<<0x18>>, 32)
+
+    addr0 = Bechamel.segwit_encode("bc", 0, prog20)
+    assert {:ok, 0, ^prog20} = Bechamel.segwit_decode("bc", addr0)
+
+    addr0_32 = Bechamel.segwit_encode("bc", 0, prog32)
+    assert {:ok, 0, ^prog32} = Bechamel.segwit_decode("bc", addr0_32)
+
+    addr16 = Bechamel.segwit_encode("bc", 16, <<0x75, 0x1E>>)
+    assert {:ok, 16, <<0x75, 0x1E>>} = Bechamel.segwit_decode("bc", addr16)
+
+    assert_raise FunctionClauseError, fn -> Bechamel.segwit_encode("bc", -1, prog20) end
+    assert_raise FunctionClauseError, fn -> Bechamel.segwit_encode("bc", 17, prog20) end
   end
 
   describe "BIP-173 valid Bech32 test vectors" do
